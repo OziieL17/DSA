@@ -5,7 +5,7 @@ analysis so it can run inside desktop 3D Slicer without processing the full
 512x512x399 reconstruction at native resolution.
 """
 
-from math import isfinite, isclose
+from math import ceil, isfinite, isclose
 
 try:
     import slicer
@@ -43,31 +43,42 @@ def isotropic_target_mm(spacing):
     return max(values)
 
 
-def crop_to_roi(volume_node, roi_node, output_node=None):
-    """Create a separate ROI on an isotropic grid; retain physical scale."""
+def _crop_volume(volume_node, roi_node, output_node=None, isotropic=False):
     _require_slicer()
     native = volume_node.GetSpacing()
     target = isotropic_target_mm(native)
+    logic = slicer.modules.cropvolume.logic()
     created = output_node is None
     if created:
-        output_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "DSAFlow_IsotropicROI")
+        name = "DSAFlow_Isotropic3D" if isotropic else "DSAFlow_VascularROI"
+        output_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", name)
     if output_node.GetID() == volume_node.GetID():
-        raise ValueError("The isotropic ROI must not overwrite the source volume.")
+        raise ValueError("The output must not overwrite the source volume.")
     params = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLCropVolumeParametersNode")
     try:
         params.SetInputVolumeNodeID(volume_node.GetID())
         params.SetROINodeID(roi_node.GetID())
         params.SetOutputVolumeNodeID(output_node.GetID())
-        params.SetVoxelBased(False)
-        params.SetIsotropicResampling(True)
-        # Crop Volume starts from the smallest native spacing in isotropic mode.
-        params.SetSpacingScalingConst(target / min(native))
-        params.SetInterpolationMode(slicer.vtkMRMLCropVolumeParametersNode.InterpolationLinear)
-        result = slicer.modules.cropvolume.logic().Apply(params)
+        params.SetVoxelBased(not isotropic)
+        if isotropic:
+            cls = slicer.vtkMRMLCropVolumeParametersNode
+            params.SetFitROIMode(cls.FitROIAlignToVolume)
+            if not logic.FitROI(params):
+                raise RuntimeError("Could not fit the normalization region to the source volume.")
+            # Crop Volume rounds the image extent down. Pad to whole output voxels
+            # so normalizing the whole volume does not crop its outer margins.
+            size = roi_node.GetSize()
+            roi_node.SetSize([ceil(length / target) * target for length in size])
+            params.SetIsotropicResampling(True)
+            params.SetSpacingScalingConst(target / min(native))
+            params.SetInterpolationMode(cls.InterpolationLinear)
+        result = logic.Apply(params)
         if result not in (None, 0) or output_node.GetImageData() is None:
-            raise RuntimeError(f"Crop Volume resampling failed (status {result}).")
-        if not all(isclose(s, target, rel_tol=1e-5, abs_tol=1e-6) for s in output_node.GetSpacing()):
-            raise RuntimeError("Output spacing does not match the isotropic target.")
+            raise RuntimeError(f"Crop Volume failed (status {result}).")
+        expected = (target,) * 3 if isotropic else native
+        if not all(isclose(s, want, rel_tol=1e-5, abs_tol=1e-6)
+                   for s, want in zip(output_node.GetSpacing(), expected)):
+            raise RuntimeError("Output spacing does not match the expected grid.")
     except Exception:
         if created:
             slicer.mrmlScene.RemoveNode(output_node)
@@ -75,6 +86,25 @@ def crop_to_roi(volume_node, roi_node, output_node=None):
     finally:
         slicer.mrmlScene.RemoveNode(params)
     return output_node
+
+
+def normalize_volume(volume_node):
+    """Use the native volume if isotropic, otherwise resample its full extent."""
+    _require_slicer()
+    native = volume_node.GetSpacing()
+    target = isotropic_target_mm(native)
+    if all(isclose(value, target, rel_tol=1e-5, abs_tol=1e-6) for value in native):
+        return volume_node
+    roi = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "DSAFlow_NormalizationBounds")
+    try:
+        return _crop_volume(volume_node, roi, isotropic=True)
+    finally:
+        slicer.mrmlScene.RemoveNode(roi)
+
+
+def crop_to_roi(volume_node, roi_node, output_node=None):
+    """Crop the already isotropic volume without interpolating it again."""
+    return _crop_volume(volume_node, roi_node, output_node)
 
 
 def frangi_multiscale(volume_node, sigmas_mm=(0.6, 1.0, 1.6), alpha=0.5, beta=0.5):
