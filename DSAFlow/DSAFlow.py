@@ -27,6 +27,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         self.logic = DSAFlowLogic()
         self.reports = []
         self.volumeNode = None
+        self.workingVolumeNode = None
         self.segmentationNode = None
         self.roiNode = None
         self.croppedNode = None
@@ -34,7 +35,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         self.seedNode = None
         self.seedSegmentationNode = None
 
-        intro = qt.QLabel("<b>DSA Flow</b><br>validate → load 3D SUB → threshold baseline → ROI → Frangi vesselness → seed connectivity → 3D review")
+        intro = qt.QLabel("<b>DSA Flow</b><br>validate → load and normalize full 3D SUB → select ROI → Frangi vesselness → seed connectivity → 3D review")
         intro.wordWrap = True
         self.layout.addWidget(intro)
 
@@ -49,14 +50,14 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         self.results = qt.QTextEdit(); self.results.readOnly = True; self.results.minimumHeight = 130
         self.layout.addWidget(self.results)
 
-        self.loadButton = qt.QPushButton("2. Load best 3D subtraction volume")
+        self.loadButton = qt.QPushButton("2. Load and normalize best 3D subtraction volume")
         self.loadButton.enabled = False; self.loadButton.connect("clicked()", self.onLoadVolume)
         self.layout.addWidget(self.loadButton)
 
         self.volumeStatus = qt.QLabel("3D volume: not loaded"); self.volumeStatus.wordWrap = True
         self.layout.addWidget(self.volumeStatus)
 
-        baselineBox = qt.QGroupBox("3. Baseline threshold (comparison only)")
+        baselineBox = qt.QGroupBox("3. Native volume threshold (comparison only)")
         baselineLayout = qt.QVBoxLayout(baselineBox)
         thresholdRow = qt.QHBoxLayout()
         thresholdRow.addWidget(qt.QLabel("Lower:"))
@@ -83,7 +84,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         self.createROIButton = qt.QPushButton("4A. Create centered ROI — reposition around aneurysm")
         self.createROIButton.enabled = False; self.createROIButton.connect("clicked()", self.onCreateROI)
         vesselLayout.addWidget(self.createROIButton)
-        self.cropButton = qt.QPushButton("4B. Create isotropic ROI (coarsest native spacing)")
+        self.cropButton = qt.QPushButton("4B. Crop the normalized volume to the selected ROI")
         self.cropButton.enabled = False; self.cropButton.connect("clicked()", self.onCropROI)
         vesselLayout.addWidget(self.cropButton)
         self.frangiButton = qt.QPushButton("4C. Run multiscale Frangi vesselness")
@@ -140,16 +141,19 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
 
     def onLoadVolume(self):
         try:
-            best = self.logic.best3DSub(self.reports); self.volumeNode = self.logic.loadSeries(best.series_uid)
-            lo, hi = self.logic.volumeRange(self.volumeNode)
-            dims = self.volumeNode.GetImageData().GetDimensions()
-            spacing = self.volumeNode.GetSpacing()
-            self.geometryTarget = self.logic.isotropicTarget(spacing)
-            grid = "×".join(f"{s:.4f}" for s in spacing)
-            self.volumeStatus.text = (
-                f"Loaded native 3D SUB | {dims[0]}×{dims[1]}×{dims[2]} voxels | "
-                f"IJK spacing {grid} mm | isotropic ROI target {self.geometryTarget:.4f} mm/axis"
-            )
+            best = self.logic.best3DSub(self.reports)
+            if best is None or not best.valid:
+                raise ValueError("Validate a 3D subtraction volume first.")
+            native = self.logic.loadSeries(best.series_uid)
+            lo, hi = self.logic.volumeRange(native)
+            self.volumeStatus.text = "Preparing the full isotropic working volume…"
+            slicer.app.processEvents()
+            self.workingVolumeNode = self.logic.normalizeVolume(native)
+            self.volumeNode = native
+            grid = "×".join(f"{s:.4f}" for s in native.GetSpacing())
+            work_grid = "×".join(f"{s:.4f}" for s in self.workingVolumeNode.GetSpacing())
+            state = "already isotropic, no resampling" if self.workingVolumeNode is native else "separate normalized copy"
+            self.volumeStatus.text = f"Native IJK {grid} mm | working IJK {work_grid} mm ({state})"
             self.segmentationNode = self.roiNode = self.croppedNode = None
             self._resetVascularPreview()
             self.cropButton.enabled = self.frangiButton.enabled = False
@@ -157,7 +161,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
             for w in [self.thresholdSpin, self.upperSpin]: w.minimum = lo; w.maximum = hi; w.enabled = True
             self.upperSpin.value = hi
             for w in [self.autoButton, self.rawButton, self.roiSizeSpin, self.createROIButton]: w.enabled = True
-            self.onAutoThreshold(); slicer.util.setSliceViewerLayers(background=self.volumeNode, fit=True)
+            self.onAutoThreshold(); slicer.util.setSliceViewerLayers(background=self.workingVolumeNode, fit=True)
         except Exception as exc:
             slicer.util.errorDisplay(f"Could not load 3D SUB:\n{exc}")
 
@@ -174,7 +178,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
 
     def onCreateROI(self):
         try:
-            self.roiNode = self.logic.createROI(self.volumeNode, self.roiSizeSpin.value, self.roiNode)
+            self.roiNode = self.logic.createROI(self.workingVolumeNode, self.roiSizeSpin.value, self.roiNode)
             self.cropButton.enabled = True
             slicer.util.infoDisplay("ROI created. Reposition/resize the magenta ROI around the aneurysm and parent arterial territory, then crop.")
         except Exception as exc: slicer.util.errorDisplay(str(exc))
@@ -191,7 +195,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         self.frangiButton.enabled = False
         self._resetVascularPreview()
         try:
-            self.croppedNode = self.logic.cropROI(self.volumeNode, self.roiNode, self.croppedNode)
+            self.croppedNode = self.logic.cropROI(self.workingVolumeNode, self.roiNode, self.croppedNode)
             dims = self.croppedNode.GetImageData().GetDimensions(); sp = self.croppedNode.GetSpacing()
             self.vesselStatus.text = f"ROI volume ready: {dims[0]}×{dims[1]}×{dims[2]} voxels | spacing {sp[0]:.3f}×{sp[1]:.3f}×{sp[2]:.3f} mm"
             self.frangiButton.enabled = True
@@ -267,7 +271,7 @@ class DSAFlowLogic(ScriptedLoadableModuleLogic):
     def autoThreshold(self, n): return self._libs()[1].percentile_threshold(n, 99.0)
     def rawPreview(self, v, lo, hi, s=None): return self._libs()[1].create_preview(v, lo, hi, s)
     def createROI(self, v, size, r=None): return self._libs()[2].create_centered_roi(v, size, r)
-    def isotropicTarget(self, spacing): return self._libs()[2].isotropic_target_mm(spacing)
+    def normalizeVolume(self, volume): return self._libs()[2].normalize_volume(volume)
     def cropROI(self, v, r, out=None): return self._libs()[2].crop_to_roi(v, r, out)
     def frangi(self, v): return self._libs()[2].frangi_multiscale(v)
     def createSeeds(self, s=None): return self._libs()[2].create_seed_node(s)
@@ -286,7 +290,7 @@ class DSAFlowLogic(ScriptedLoadableModuleLogic):
                 lines.append(f"  {r.file_count} slices | {m.get('rows')}×{m.get('columns')}")
                 if sp:
                     grid = "×".join(f"{s:.4f}" for s in sp)
-                    lines.append(f"  DICOM IJK spacing {grid} mm | isotropic ROI target {max(sp):.4f} mm/axis")
+                    lines.append(f"  DICOM IJK spacing {grid} mm | isotropic working volume target {max(sp):.4f} mm/axis")
                 else:
                     lines.append("  3D spacing not verified from slice positions; check loaded volume before processing.")
             else: lines.append(f"  {m.get('number_of_frames')} frames | {m.get('cine_rate_fps')} fps | angles {m.get('primary_angle_deg')}°/{m.get('secondary_angle_deg')}°")
