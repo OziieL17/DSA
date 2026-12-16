@@ -5,6 +5,8 @@ analysis so it can run inside desktop 3D Slicer without processing the full
 512x512x399 reconstruction at native resolution.
 """
 
+from math import isfinite, isclose
+
 try:
     import slicer
     import vtk
@@ -33,20 +35,43 @@ def create_centered_roi(volume_node, size_mm=50.0, roi_node=None):
     return roi_node
 
 
-def crop_to_roi(volume_node, roi_node, spacing_scale=2.0, output_node=None):
-    """Crop/resample volume to ROI using Slicer's Crop Volume module."""
+def isotropic_target_mm(spacing):
+    """Use the coarsest native sampling; never modify the input geometry."""
+    values = tuple(float(value) for value in spacing)
+    if len(values) != 3 or not all(isfinite(value) and value > 0 for value in values):
+        raise ValueError("Expected three positive, finite native voxel spacings in mm.")
+    return max(values)
+
+
+def crop_to_roi(volume_node, roi_node, output_node=None):
+    """Create a separate ROI on an isotropic grid; retain physical scale."""
     _require_slicer()
-    if output_node is None:
-        output_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "DSAFlow_VascularROI_Volume")
+    native = volume_node.GetSpacing()
+    target = isotropic_target_mm(native)
+    created = output_node is None
+    if created:
+        output_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "DSAFlow_IsotropicROI")
+    if output_node.GetID() == volume_node.GetID():
+        raise ValueError("The isotropic ROI must not overwrite the source volume.")
     params = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLCropVolumeParametersNode")
     try:
         params.SetInputVolumeNodeID(volume_node.GetID())
         params.SetROINodeID(roi_node.GetID())
         params.SetOutputVolumeNodeID(output_node.GetID())
-        params.SetVoxelBased(True)
-        params.SetSpacingScalingConst(float(spacing_scale))
-        params.SetInterpolationMode(2)  # linear
-        slicer.modules.cropvolume.logic().Apply(params)
+        params.SetVoxelBased(False)
+        params.SetIsotropicResampling(True)
+        # Crop Volume starts from the smallest native spacing in isotropic mode.
+        params.SetSpacingScalingConst(target / min(native))
+        params.SetInterpolationMode(slicer.vtkMRMLCropVolumeParametersNode.InterpolationLinear)
+        result = slicer.modules.cropvolume.logic().Apply(params)
+        if result not in (None, 0) or output_node.GetImageData() is None:
+            raise RuntimeError(f"Crop Volume resampling failed (status {result}).")
+        if not all(isclose(s, target, rel_tol=1e-5, abs_tol=1e-6) for s in output_node.GetSpacing()):
+            raise RuntimeError("Output spacing does not match the isotropic target.")
+    except Exception:
+        if created:
+            slicer.mrmlScene.RemoveNode(output_node)
+        raise
     finally:
         slicer.mrmlScene.RemoveNode(params)
     return output_node
