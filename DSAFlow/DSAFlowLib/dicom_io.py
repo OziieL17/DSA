@@ -7,6 +7,8 @@ next processing stage.
 """
 
 from dataclasses import dataclass, asdict
+from math import isfinite, sqrt
+from statistics import median
 from typing import List, Optional
 
 try:
@@ -92,6 +94,32 @@ def _split_numbers(value):
         return None
 
 
+def spacing_from_positions(pixel_spacing, orientation, positions):
+    """Return native IJK sampling using physical position, not slice thickness."""
+    if (pixel_spacing is None or len(pixel_spacing) != 2 or
+            any(not isfinite(v) or v <= 0 for v in pixel_spacing) or
+            orientation is None or len(orientation) != 6 or
+            any(not isfinite(v) for v in orientation) or len(positions) < 2):
+        return None
+    a, b, c, d, e, f = orientation
+    normal = (b*f - c*e, c*d - a*f, a*e - b*d)
+    norm = sqrt(sum(v*v for v in normal))
+    if norm < 1e-8:
+        return None
+    offsets = []
+    for point in positions:
+        if point is None or len(point) != 3 or any(not isfinite(v) for v in point):
+            return None
+        offsets.append(sum(x * n for x, n in zip(point, normal)) / norm)
+    offsets.sort()
+    gaps = [hi - lo for lo, hi in zip(offsets, offsets[1:])]
+    step = median(gaps)
+    if step <= 0 or any(g <= 0 or abs(g - step) > max(0.01, step * 0.02) for g in gaps):
+        return None
+    row, column = pixel_spacing
+    return column, row, step
+
+
 def all_series_uids():
     """Return all SeriesInstanceUIDs currently indexed by Slicer's DICOM DB."""
     _require_slicer()
@@ -162,9 +190,24 @@ def inspect_series(series_uid: str) -> SeriesReport:
         }
         for label, passed in checks.items():
             (ok if passed else failures).append(label if passed else f"Missing/invalid: {label}")
-        spacing = metadata["pixel_spacing_mm"]
-        thickness = metadata["slice_thickness_mm"]
-        if spacing and thickness and max(abs(spacing[0]-thickness), abs(spacing[1]-thickness)) > 0.02:
+        orientation = metadata["image_orientation_patient"]
+        slice_geometry = [
+            (_split_numbers(_value(db, path, TAGS["image_orientation_patient"])),
+             _split_numbers(_value(db, path, TAGS["image_position_patient"])))
+            for path in files
+        ]
+        common_orientation = orientation and all(
+            actual is not None and len(actual) == len(orientation) and
+            all(abs(x-y) < 1e-4 for x, y in zip(actual, orientation))
+            for actual, _ in slice_geometry
+        )
+        spacing = (spacing_from_positions(metadata["pixel_spacing_mm"], orientation,
+                                          [point for _, point in slice_geometry])
+                   if common_orientation else None)
+        metadata["voxel_spacing_ijk_mm"] = spacing
+        if spacing is None:
+            warnings.append("Slice positions/orientations do not verify a uniform 3D sampling grid")
+        elif max(spacing) - min(spacing) > 0.02:
             warnings.append("Voxel spacing is not approximately isotropic")
 
     elif kind == "XA_CINE":
