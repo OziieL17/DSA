@@ -78,15 +78,12 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         roiRow.addWidget(qt.QLabel("ROI size (mm):"))
         self.roiSizeSpin = qt.QDoubleSpinBox(); self.roiSizeSpin.minimum = 20; self.roiSizeSpin.maximum = 120; self.roiSizeSpin.value = 50; self.roiSizeSpin.enabled = False
         roiRow.addWidget(self.roiSizeSpin)
-        roiRow.addWidget(qt.QLabel("Resample ×:"))
-        self.resampleSpin = qt.QDoubleSpinBox(); self.resampleSpin.minimum = 1.0; self.resampleSpin.maximum = 4.0; self.resampleSpin.singleStep = 0.5; self.resampleSpin.value = 2.0; self.resampleSpin.enabled = False
-        roiRow.addWidget(self.resampleSpin)
         vesselLayout.addLayout(roiRow)
 
         self.createROIButton = qt.QPushButton("4A. Create centered ROI — reposition around aneurysm")
         self.createROIButton.enabled = False; self.createROIButton.connect("clicked()", self.onCreateROI)
         vesselLayout.addWidget(self.createROIButton)
-        self.cropButton = qt.QPushButton("4B. Crop/resample selected ROI")
+        self.cropButton = qt.QPushButton("4B. Create isotropic ROI (coarsest native spacing)")
         self.cropButton.enabled = False; self.cropButton.connect("clicked()", self.onCropROI)
         vesselLayout.addWidget(self.cropButton)
         self.frangiButton = qt.QPushButton("4C. Run multiscale Frangi vesselness")
@@ -129,6 +126,7 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
         note.wordWrap = True; self.layout.addWidget(note); self.layout.addStretch(1)
 
     def onScan(self):
+        self.loadButton.enabled = False
         try:
             self.reports = self.logic.scanInput(); self.results.setPlainText(self.logic.formatReports(self.reports))
             best = self.logic.best3DSub(self.reports); cine = [r for r in self.reports if r.kind == "XA_CINE" and r.valid]
@@ -143,11 +141,22 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
     def onLoadVolume(self):
         try:
             best = self.logic.best3DSub(self.reports); self.volumeNode = self.logic.loadSeries(best.series_uid)
-            lo, hi = self.logic.volumeRange(self.volumeNode); dims = self.volumeNode.GetImageData().GetDimensions(); spacing = self.volumeNode.GetSpacing()
-            self.volumeStatus.text = f"Loaded 3D SUB | {dims[0]}×{dims[1]}×{dims[2]} | {spacing[0]:.4f}×{spacing[1]:.4f}×{spacing[2]:.4f} mm | intensity {lo:.1f}–{hi:.1f}"
+            lo, hi = self.logic.volumeRange(self.volumeNode)
+            dims = self.volumeNode.GetImageData().GetDimensions()
+            spacing = self.volumeNode.GetSpacing()
+            self.geometryTarget = self.logic.isotropicTarget(spacing)
+            grid = "×".join(f"{s:.4f}" for s in spacing)
+            self.volumeStatus.text = (
+                f"Loaded native 3D SUB | {dims[0]}×{dims[1]}×{dims[2]} voxels | "
+                f"IJK spacing {grid} mm | isotropic ROI target {self.geometryTarget:.4f} mm/axis"
+            )
+            self.segmentationNode = self.roiNode = self.croppedNode = None
+            self._resetVascularPreview()
+            self.cropButton.enabled = self.frangiButton.enabled = False
+            self.vesselStatus.text = "Vesselness: not generated"
             for w in [self.thresholdSpin, self.upperSpin]: w.minimum = lo; w.maximum = hi; w.enabled = True
             self.upperSpin.value = hi
-            for w in [self.autoButton, self.rawButton, self.roiSizeSpin, self.resampleSpin, self.createROIButton]: w.enabled = True
+            for w in [self.autoButton, self.rawButton, self.roiSizeSpin, self.createROIButton]: w.enabled = True
             self.onAutoThreshold(); slicer.util.setSliceViewerLayers(background=self.volumeNode, fit=True)
         except Exception as exc:
             slicer.util.errorDisplay(f"Could not load 3D SUB:\n{exc}")
@@ -170,9 +179,19 @@ class DSAFlowWidget(ScriptedLoadableModuleWidget):
             slicer.util.infoDisplay("ROI created. Reposition/resize the magenta ROI around the aneurysm and parent arterial territory, then crop.")
         except Exception as exc: slicer.util.errorDisplay(str(exc))
 
+    def _resetVascularPreview(self):
+        # Release workflow references, not previously saved scene nodes.
+        self.vesselnessNode = self.seedNode = self.seedSegmentationNode = None
+        for widget in (self.seedButton, self.vesselThresholdSpin, self.seedMinSpin,
+                       self.connectButton, self.seed3DButton, self.acceptButton):
+            widget.enabled = False
+        self.seedStatus.text = "Seed connectivity: not generated"
+
     def onCropROI(self):
+        self.frangiButton.enabled = False
+        self._resetVascularPreview()
         try:
-            self.croppedNode = self.logic.cropROI(self.volumeNode, self.roiNode, self.resampleSpin.value, self.croppedNode)
+            self.croppedNode = self.logic.cropROI(self.volumeNode, self.roiNode, self.croppedNode)
             dims = self.croppedNode.GetImageData().GetDimensions(); sp = self.croppedNode.GetSpacing()
             self.vesselStatus.text = f"ROI volume ready: {dims[0]}×{dims[1]}×{dims[2]} voxels | spacing {sp[0]:.3f}×{sp[1]:.3f}×{sp[2]:.3f} mm"
             self.frangiButton.enabled = True
@@ -248,7 +267,8 @@ class DSAFlowLogic(ScriptedLoadableModuleLogic):
     def autoThreshold(self, n): return self._libs()[1].percentile_threshold(n, 99.0)
     def rawPreview(self, v, lo, hi, s=None): return self._libs()[1].create_preview(v, lo, hi, s)
     def createROI(self, v, size, r=None): return self._libs()[2].create_centered_roi(v, size, r)
-    def cropROI(self, v, r, scale, out=None): return self._libs()[2].crop_to_roi(v, r, scale, out)
+    def isotropicTarget(self, spacing): return self._libs()[2].isotropic_target_mm(spacing)
+    def cropROI(self, v, r, out=None): return self._libs()[2].crop_to_roi(v, r, out)
     def frangi(self, v): return self._libs()[2].frangi_multiscale(v)
     def createSeeds(self, s=None): return self._libs()[2].create_seed_node(s)
     def seedConnectivity(self, v, seeds, thr, minvox, seg=None):
@@ -261,7 +281,14 @@ class DSAFlowLogic(ScriptedLoadableModuleLogic):
         for r in sorted(reports, key=lambda x: (x.kind, x.description)):
             lines.append(f"[{'PASS' if r.valid else 'REVIEW'}] {r.kind} | {r.description} | {r.score}/100")
             m = r.metadata
-            if r.kind == "3D_SUB": lines.append(f"  {r.file_count} slices | {m.get('rows')}×{m.get('columns')} | spacing {m.get('pixel_spacing_mm')} mm")
+            if r.kind == "3D_SUB":
+                sp = m.get("voxel_spacing_ijk_mm")
+                lines.append(f"  {r.file_count} slices | {m.get('rows')}×{m.get('columns')}")
+                if sp:
+                    grid = "×".join(f"{s:.4f}" for s in sp)
+                    lines.append(f"  DICOM IJK spacing {grid} mm | isotropic ROI target {max(sp):.4f} mm/axis")
+                else:
+                    lines.append("  3D spacing not verified from slice positions; check loaded volume before processing.")
             else: lines.append(f"  {m.get('number_of_frames')} frames | {m.get('cine_rate_fps')} fps | angles {m.get('primary_angle_deg')}°/{m.get('secondary_angle_deg')}°")
             for item in r.warnings: lines.append(f"  WARNING: {item}")
             for item in r.failures: lines.append(f"  FAIL: {item}")
